@@ -1,0 +1,286 @@
+# Full run: RAID Web domains (reddit, news, reviews, wiki) + MAGE cross-dataset (cmv, eli5, yelp)
+# Stages: prepare -> verify (stops if scores differ from official code) -> transform -> score -> supervised -> eval
+# Splits by source item: 50/20/30. Supervised detectors train on RAID only; MAGE is unseen for them.
+# Platform limits in transforms must be checked against official documentation before the paper.
+run_name: full
+seed: 2027
+device: auto
+stages:
+- prepare
+- verify
+- transform
+- score
+- supervised
+- score_large
+- eval
+paths:
+  raw: data/raw
+  work: data/work_full
+  results: results/full
+  reports: reports
+  figures: figures/full
+datasets:
+  raid:
+    enabled: true
+    url: https://dataset.raid-bench.xyz/train_none.csv
+    file: raid_train_none.csv
+    licence: MIT
+    licence_source: https://github.com/liamdugan/raid (LICENSE); Hugging Face card liamdugan/raid
+    licence_checked: '2026-11-29'
+  mage:
+    enabled: true
+    hf_repo: yaful/MAGE
+    files:
+    - test.csv
+    licence: Apache-2.0 (Hugging Face card)
+    licence_note: GitHub README badge shows CC BY 4.0. The two do not match. Confirm with the authors before release.
+    licence_source: https://huggingface.co/datasets/yaful/MAGE ; https://github.com/yafuly/MAGE
+    licence_checked: '2026-11-29'
+  m4gt:
+    enabled: false
+    gdrive_folder: https://drive.google.com/drive/folders/1xC-n5hHiXmaCLmA0q3p8Cbyd7Dk0dpDE
+    licence: CC BY-SA 4.0
+    licence_note: 'ShareAlike: any released derivative must also be CC BY-SA 4.0.'
+    licence_source: https://github.com/mbzuai-nlp/M4GT-Bench ; COLING 2025 GenAI Detection Task 1 data table
+    licence_checked: '2026-11-29'
+sample:
+  split_fractions:
+    train: 0.5
+    val: 0.2
+    test: 0.3
+  n_train_per_label: 900
+  n_val_per_label: 250
+  n_test_per_label: 300
+  train_sources:
+  - raid
+  min_chars: 200
+  sources:
+    raid:
+    - reddit
+    - news
+    - reviews
+    - wiki
+    mage:
+    - cmv
+    - eli5
+    - yelp
+detectors:
+  observer: Qwen/Qwen2.5-1.5B
+  performer: Qwen/Qwen2.5-1.5B-Instruct
+  max_tokens: 512
+  batch_size: 4
+  dtype: float16
+detectors_large:
+  observer: Qwen/Qwen2.5-3B
+  performer: Qwen/Qwen2.5-3B-Instruct
+  suffix: _3b
+  max_tokens: 512
+  batch_size: 2
+  dtype: float16
+  fp32_fallback: false      # 32 GB Mac: no room for float32 copies; NaN batches are left NaN and counted
+  min_free_gb: 15           # the pair is about 12.4 GB; skipped (with a log line) if less is free
+  sources: [raid]
+  clean_val_human_only: true
+  eta_limit_hours: 24
+  conditions: [clean, trunc_280, thread_280, social_decor, repost_c30, mixed_50, ocr, mt_de, raid_homoglyph,
+    raid_zero_width, typos, humaniser, homoglyph__norm, typos__social__trunc_280]
+verify:
+  n_texts: 200
+  min_spearman: 0.995
+  max_auroc_diff: 0.01
+supervised:
+  enabled: true
+  model: FacebookAI/roberta-base
+  train_sources:
+  - raid
+  max_len: 256
+  batch_size: 16
+  lr: 2.0e-05
+  epochs: 2
+  augment:
+    p: 0.5
+    seen:
+    - trunc_280
+    - trunc_500
+    - thread_280
+    - md_roundtrip
+    - unicode_norm
+    - repost_c30
+    - mixed_25
+    - copy_paste
+    - raid_number
+    - raid_article_deletion
+    - raid_insert_paragraphs
+    - raid_upper_lower
+    - raid_whitespace
+    - raid_alt_spelling
+    - typos
+eval:
+  fpr:
+  - 0.01
+  - 0.05
+  bootstrap: 1000
+  calibration_source: raid
+  primary:
+  - binoculars
+  - fast_detectgpt
+  - roberta_clean
+  - roberta_aug
+  - binoculars_3b
+  - fast_detectgpt_3b
+eta_limit_hours: 30
+transforms:
+- name: trunc_280
+  kind: truncate
+  chars: 280
+  note: X/Twitter standard post limit (verify)
+- name: trunc_300
+  kind: truncate
+  chars: 300
+  note: Bluesky post limit (verify)
+  sources:
+  - raid
+- name: trunc_500
+  kind: truncate
+  chars: 500
+  note: Threads / Mastodon default limit (verify)
+  sources:
+  - raid
+- name: thread_280
+  kind: thread_split
+  chars: 280
+- name: md_roundtrip
+  kind: markdown_roundtrip
+  sources:
+  - raid
+- name: web_extract
+  kind: web_extract
+- name: unicode_norm
+  kind: unicode_normalise
+- name: social_decor
+  kind: social_decor
+  n_hashtags: 2
+  p_emoji: 0.3
+  p_mention: 0.3
+  p_url: 0.5
+  note: rates are placeholders; ground them in published statistics for open social media corpora
+- name: repost_c30
+  kind: repost
+  comment_words: 30
+- name: mixed_25
+  kind: mixed
+  human_share: 0.25
+  sources:
+  - raid
+- name: mixed_50
+  kind: mixed
+  human_share: 0.5
+- name: mt_de
+  kind: mt_roundtrip
+  pivot: de
+  fwd: Helsinki-NLP/opus-mt-en-de
+  back: Helsinki-NLP/opus-mt-de-en
+  sources:
+  - raid
+- name: ocr
+  kind: screenshot_ocr
+  width: 640
+  font_size: 18
+  max_lines: 40
+- name: copy_paste
+  kind: copy_paste
+  sources:
+  - raid
+- name: raid_homoglyph
+  kind: raid
+  attack: homoglyph
+- name: raid_number
+  kind: raid
+  attack: number
+  sources:
+  - raid
+- name: raid_article_deletion
+  kind: raid
+  attack: article_deletion
+  sources:
+  - raid
+- name: raid_insert_paragraphs
+  kind: raid
+  attack: insert_paragraphs
+  sources:
+  - raid
+- name: raid_upper_lower
+  kind: raid
+  attack: upper_lower
+  sources:
+  - raid
+- name: raid_whitespace
+  kind: raid
+  attack: whitespace
+  sources:
+  - raid
+- name: raid_zero_width
+  kind: raid
+  attack: zero_width_space
+- name: raid_alt_spelling
+  kind: raid
+  attack: alternative_spelling
+  sources:
+  - raid
+- name: typos
+  kind: typos
+  rate: 0.03
+- name: humaniser
+  kind: humaniser
+  ollama_model: qwen2.5:3b
+  max_items_per_label: 100
+  temperature: 0.7
+  sources:
+  - raid
+  apply_to: machine
+- name: humaniser_human
+  kind: humaniser
+  ollama_model: qwen2.5:3b
+  apply_to: human
+  max_items_per_label: 100
+  temperature: 0.7
+  sources:
+  - raid
+  note: AI-edited human text; reported as share flagged, not as AUROC
+- name: homoglyph__norm
+  kind: chain
+  base: raid_homoglyph
+  then:
+  - unicode_norm
+- name: zero_width__norm
+  kind: chain
+  base: raid_zero_width
+  then:
+  - unicode_norm
+- name: whitespace__norm
+  kind: chain
+  base: raid_whitespace
+  then:
+  - unicode_norm
+  sources:
+  - raid
+- name: humaniser__trunc_500
+  kind: chain
+  base: humaniser
+  then:
+  - trunc_500
+  sources:
+  - raid
+- name: humaniser__repost
+  kind: chain
+  base: humaniser
+  then:
+  - repost_c30
+  sources:
+  - raid
+- name: typos__social__trunc_280
+  kind: chain
+  base: typos
+  then:
+  - social_decor
+  - trunc_280

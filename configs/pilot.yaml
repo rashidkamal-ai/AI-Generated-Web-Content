@@ -1,0 +1,94 @@
+# Pilot run: checkpoint 1 (data audit) + checkpoint 2 (pilot: one domain, two detectors, all transformations)
+run_name: pilot
+seed: 2027
+device: auto            # auto = mps (Apple GPU) > cuda > cpu
+
+paths:
+  raw: data/raw
+  work: data/work
+  results: results/pilot
+  reports: reports
+  figures: figures/pilot
+
+datasets:
+  raid:
+    enabled: true
+    url: https://dataset.raid-bench.xyz/train_none.csv     # RAID-train without adversarial rows (~802 MB)
+    file: raid_train_none.csv
+    licence: MIT
+    licence_source: https://github.com/liamdugan/raid (LICENSE); Hugging Face card liamdugan/raid
+    licence_checked: "2026-11-29"
+  mage:
+    enabled: true
+    hf_repo: yaful/MAGE
+    files: [test.csv]          # audit only needs one split for domain/label counts; add train.csv, valid.csv for the full run
+    licence: "Apache-2.0 (Hugging Face card)"
+    licence_note: "GitHub README badge shows CC BY 4.0. The two do not match. Confirm with the authors before release."
+    licence_source: https://huggingface.co/datasets/yaful/MAGE ; https://github.com/yafuly/MAGE
+    licence_checked: "2026-11-29"
+  m4gt:
+    enabled: false             # data is on Google Drive; set true to try a gdown download
+    gdrive_folder: https://drive.google.com/drive/folders/1xC-n5hHiXmaCLmA0q3p8Cbyd7Dk0dpDE
+    licence: CC BY-SA 4.0
+    licence_note: "ShareAlike: any released derivative must also be CC BY-SA 4.0."
+    licence_source: https://github.com/mbzuai-nlp/M4GT-Bench ; COLING 2025 GenAI Detection Task 1 data table
+    licence_checked: "2026-11-29"
+
+pilot:
+  source: raid
+  domain: reddit
+  split_fractions: {train: 0.7, val: 0.1, test: 0.2}   # assigned by source item, so a human text and its machine versions share a split
+  n_test_per_label: 400       # 400 human + 400 machine in test
+  n_val_per_label: 150        # 150 human + 150 machine in validation (clean only, for thresholds)
+  min_chars: 200              # drop very short items before sampling
+
+detectors:
+  observer: Qwen/Qwen2.5-1.5B             # base model: Fast-DetectGPT scoring/reference, Binoculars observer, log-likelihood, log-rank
+  performer: Qwen/Qwen2.5-1.5B-Instruct   # Binoculars performer (same tokenizer as observer)
+  max_tokens: 512
+  batch_size: 4
+  dtype: float16              # MPS; any batch giving NaN is re-run in float32
+
+eval:
+  fpr: [0.01, 0.05]
+  bootstrap: 1000
+  primary: [binoculars, fast_detectgpt]   # the two pilot detectors; log-likelihood, log-rank and LRR come free from the same pass
+
+eta_limit_hours: 8            # scoring stops before starting if the estimate is above this
+
+# Platform limits below must be checked against official documentation before the paper.
+transforms:
+  # ---- A. incidental (platform / sharing) ----
+  - {name: trunc_280, kind: truncate, chars: 280, note: "X/Twitter standard post limit (verify)"}
+  - {name: trunc_300, kind: truncate, chars: 300, note: "Bluesky post limit (verify)"}
+  - {name: trunc_500, kind: truncate, chars: 500, note: "Threads / Mastodon default limit (verify)"}
+  - {name: thread_280, kind: thread_split, chars: 280}
+  - {name: md_roundtrip, kind: markdown_roundtrip}
+  - {name: web_extract, kind: web_extract}
+  - {name: unicode_norm, kind: unicode_normalise}
+  - {name: social_decor, kind: social_decor, n_hashtags: 2, p_emoji: 0.3, p_mention: 0.3, p_url: 0.5,
+     note: "rates are placeholders; ground them in published statistics for open social media corpora"}
+  - {name: repost_c30, kind: repost, comment_words: 30}
+  - {name: mixed_25, kind: mixed, human_share: 0.25}
+  - {name: mixed_50, kind: mixed, human_share: 0.50}
+  - {name: mt_de, kind: mt_roundtrip, pivot: de, fwd: Helsinki-NLP/opus-mt-en-de, back: Helsinki-NLP/opus-mt-de-en}
+  - {name: ocr, kind: screenshot_ocr, width: 640, font_size: 18, max_lines: 40}
+  - {name: copy_paste, kind: copy_paste}
+  # ---- B. deliberate (evasion) ----
+  - {name: raid_homoglyph, kind: raid, attack: homoglyph}
+  - {name: raid_number, kind: raid, attack: number}
+  - {name: raid_article_deletion, kind: raid, attack: article_deletion}
+  - {name: raid_insert_paragraphs, kind: raid, attack: insert_paragraphs}
+  - {name: raid_upper_lower, kind: raid, attack: upper_lower}
+  - {name: raid_whitespace, kind: raid, attack: whitespace}
+  - {name: raid_zero_width, kind: raid, attack: zero_width_space}
+  - {name: raid_alt_spelling, kind: raid, attack: alternative_spelling}
+  - {name: typos, kind: typos, rate: 0.03}
+  - {name: humaniser, kind: humaniser, ollama_model: "qwen2.5:3b", max_items_per_label: 150, temperature: 0.7}
+  # ---- C. chains (base condition, then further steps) ----
+  - {name: homoglyph__norm, kind: chain, base: raid_homoglyph, then: [unicode_norm]}
+  - {name: zero_width__norm, kind: chain, base: raid_zero_width, then: [unicode_norm]}
+  - {name: whitespace__norm, kind: chain, base: raid_whitespace, then: [unicode_norm]}
+  - {name: humaniser__trunc_500, kind: chain, base: humaniser, then: [trunc_500]}
+  - {name: humaniser__repost, kind: chain, base: humaniser, then: [repost_c30]}
+  - {name: typos__social__trunc_280, kind: chain, base: typos, then: [social_decor, trunc_280]}
